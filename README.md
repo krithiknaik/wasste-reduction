@@ -71,10 +71,10 @@ Use a URL-encoded password if it contains reserved URL characters. The same SQLA
 ## Main features
 
 - Public landing, mission, and contact pages; submitted contact messages are persisted and visible to administrators.
-- Donor and receiver registration with Werkzeug password hashing and Flask sessions. Admin accounts are provisioned only through `init_db.py`.
+- Donor, receiver, and volunteer registration with Werkzeug password hashing and Flask sessions. Volunteers set their availability, browse active food offers, review donor-approved delivery requests with pickup and recipient details, accept deliveries, decline requests for themselves, and mark deliveries complete. Donors and receivers see current volunteer availability and delivery assignment status. Admin accounts are provisioned only through `init_db.py`.
 - Donor listings with optional JPG/PNG/WebP photo uploads, quantity/unit, preparation and expiry dates, pickup availability, and coordinates. New listings remain pending until an administrator approves them.
 - Receiver listing search and filters; requests reserve pending quantities and are checked again atomically when a donor accepts. Expired listings with no collection requests are automatically deleted, including their uploaded image, the next time the application is accessed; listings with request history remain marked expired.
-- Donor acceptance/rejection, receiver request tracking, pickup completion, and in-app notifications.
+- Donor acceptance/rejection, receiver request tracking, pickup completion, post-completion receiver feedback, and in-app notifications.
 - Admin overview and status chart, registered user name/email/phone/address/role/status details, user activation/deactivation, listing moderation/removal, pending request closure, reported-user/listing review, and contact inbox.
 - CSRF tokens on state-changing forms, role checks, upload extension/signature validation, a 5 MB upload limit, and server-side form validation.
 

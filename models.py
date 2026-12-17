@@ -22,11 +22,18 @@ class User(db.Model):
     longitude = db.Column(db.Float)
     account_status = db.Column(db.String(16), nullable=False, default="active")
     contact_sharing_enabled = db.Column(db.Boolean, nullable=False, default=False, server_default="0")
+    volunteer_available = db.Column(db.Boolean, nullable=False, default=False, server_default="0")
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     donations = db.relationship("FoodDonation", back_populates="donor", cascade="all, delete-orphan")
     requests = db.relationship("FoodRequest", back_populates="receiver", cascade="all, delete-orphan")
     notifications = db.relationship("Notification", back_populates="user", cascade="all, delete-orphan")
     reports = db.relationship("ContentReport", back_populates="reporter", foreign_keys="ContentReport.reporter_id")
+    delivery_assignments = db.relationship(
+        "VolunteerAssignment", back_populates="volunteer", cascade="all, delete-orphan"
+    )
+    delivery_declines = db.relationship(
+        "VolunteerDecline", back_populates="volunteer", cascade="all, delete-orphan"
+    )
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -69,6 +76,49 @@ class FoodRequest(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     donation = db.relationship("FoodDonation", back_populates="requests")
     receiver = db.relationship("User", back_populates="requests")
+    feedback = db.relationship(
+        "FoodFeedback", back_populates="food_request", uselist=False, cascade="all, delete-orphan"
+    )
+    volunteer_assignment = db.relationship(
+        "VolunteerAssignment", back_populates="food_request", uselist=False, cascade="all, delete-orphan"
+    )
+    volunteer_declines = db.relationship(
+        "VolunteerDecline", back_populates="food_request", cascade="all, delete-orphan"
+    )
+
+
+class VolunteerAssignment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(db.Integer, db.ForeignKey("food_request.id"), nullable=False, unique=True, index=True)
+    volunteer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    status = db.Column(db.String(16), nullable=False, default="active")
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    completed_at = db.Column(db.DateTime)
+    food_request = db.relationship("FoodRequest", back_populates="volunteer_assignment")
+    volunteer = db.relationship("User", back_populates="delivery_assignments")
+
+
+class VolunteerDecline(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(db.Integer, db.ForeignKey("food_request.id"), nullable=False, index=True)
+    volunteer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    __table_args__ = (
+        db.UniqueConstraint("request_id", "volunteer_id", name="uq_volunteer_declined_request"),
+    )
+    food_request = db.relationship("FoodRequest", back_populates="volunteer_declines")
+    volunteer = db.relationship("User", back_populates="delivery_declines")
+
+
+class FoodFeedback(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(
+        db.Integer, db.ForeignKey("food_request.id"), nullable=False, unique=True, index=True
+    )
+    rating = db.Column(db.Integer, nullable=False)
+    comment = db.Column(db.Text, nullable=False, default="")
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    food_request = db.relationship("FoodRequest", back_populates="feedback")
 
 
 class Notification(db.Model):

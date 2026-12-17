@@ -13,10 +13,14 @@ from flask import (
     Flask, abort, current_app, flash, jsonify, redirect, render_template, request, session, url_for,
 )
 from sqlalchemy import func, inspect, or_, text, update
+from sqlalchemy.exc import IntegrityError
 from werkzeug.utils import secure_filename
 
 from config import Config
-from models import ContentReport, ContactMessage, FoodDonation, FoodRequest, Notification, User, db, utcnow
+from models import (
+    ContentReport, ContactMessage, FoodDonation, FoodFeedback, FoodRequest, Notification, User,
+    VolunteerAssignment, VolunteerDecline, db, utcnow,
+)
 
 ALLOWED_CATEGORIES = (
     "Prepared meals",
@@ -75,6 +79,9 @@ def create_app(test_config=None):
         return {
             "current_user": current_user,
             "unread_count": unread_count,
+            "available_volunteer_count": User.query.filter_by(
+                role="volunteer", account_status="active", volunteer_available=True
+            ).count(),
             "current_year": datetime.now().year,
             "csrf_token": csrf_token,
             "categories": ALLOWED_CATEGORIES,
@@ -155,8 +162,8 @@ def create_app(test_config=None):
                 flash("Enter your name and a valid email address.", "error")
             elif not valid_phone(phone):
                 flash("Enter a phone number containing exactly 10 digits.", "error")
-            elif role not in ("donor", "receiver"):
-                flash("Choose whether you are donating or receiving food.", "error")
+            elif role not in ("donor", "receiver", "volunteer"):
+                flash("Choose whether you are donating, receiving, or delivering food.", "error")
             elif not address:
                 flash("Enter your address.", "error")
             elif len(password) < 10:
@@ -166,10 +173,27 @@ def create_app(test_config=None):
             elif User.query.filter_by(email=email).first():
                 flash("An account with that email already exists.", "error")
             else:
-                user = User(full_name=name, email=email, phone=phone[:40], role=role, address=address[:300])
+                account_status = "pending" if role == "receiver" else "active"
+                user = User(
+                    full_name=name,
+                    email=email,
+                    phone=phone[:40],
+                    role=role,
+                    address=address[:300],
+                    account_status=account_status,
+                )
                 user.set_password(password)
                 db.session.add(user)
+                if role == "receiver":
+                    db.session.flush()
+                    notify_admins(
+                        f"New receiver account awaiting approval: {name} ({email}).",
+                        "verification",
+                    )
                 db.session.commit()
+                if role == "receiver":
+                    flash("Your receiver account was submitted for admin approval. You will be able to sign in after it is approved.", "success")
+                    return redirect(url_for("login"))
                 session.clear()
                 session["user_id"] = user.id
                 flash("Welcome to FoodShare. Your account is ready.", "success")
@@ -186,7 +210,10 @@ def create_app(test_config=None):
             password = request.form.get("password", "")
             user = User.query.filter_by(email=email).first()
             if user is None or not user.check_password(password) or user.account_status != "active":
-                flash("The email or password is incorrect, or the account is inactive.", "error")
+                if user is not None and user.role == "receiver" and user.account_status == "pending":
+                    flash("Your receiver account is awaiting admin approval.", "error")
+                else:
+                    flash("The email or password is incorrect, or the account is inactive.", "error")
             else:
                 session.clear()
                 session["user_id"] = user.id
@@ -222,7 +249,9 @@ def create_app(test_config=None):
             return redirect(url_for("admin_dashboard"))
         if user.role == "donor":
             return redirect(url_for("donor_dashboard"))
-        return redirect(url_for("receiver_dashboard"))
+        if user.role == "receiver":
+            return redirect(url_for("receiver_dashboard"))
+        return redirect(url_for("volunteer_dashboard"))
 
     @app.route("/donor")
     @role_required("donor")
@@ -274,6 +303,141 @@ def create_app(test_config=None):
         return render_template("dashboard.html", mode="receiver", donations=donations, requests=requests,
                                selected_category=category, selected_location=location, search=search, minimum=minimum)
 
+    @app.route("/volunteer")
+    @role_required("volunteer")
+    def volunteer_dashboard():
+        user = get_current_user()
+        available_donations = FoodDonation.query.join(User).filter(
+            FoodDonation.status == "available",
+            FoodDonation.expiry_datetime > utcnow(),
+            User.account_status == "active",
+            ~FoodDonation.requests.any(FoodRequest.request_status == "accepted"),
+        ).order_by(FoodDonation.expiry_datetime.asc()).all()
+        open_requests = FoodRequest.query.join(FoodDonation).join(
+            User, FoodRequest.receiver_id == User.id
+        ).filter(
+            FoodRequest.request_status == "accepted",
+            FoodDonation.status.in_(("available", "claimed")),
+            FoodDonation.expiry_datetime > utcnow(),
+            FoodDonation.donor.has(account_status="active"),
+            User.account_status == "active",
+            ~FoodRequest.volunteer_assignment.has(),
+            ~FoodRequest.volunteer_declines.any(VolunteerDecline.volunteer_id == user.id),
+        ).order_by(FoodRequest.created_at.asc()).all()
+        assignments = VolunteerAssignment.query.filter_by(volunteer_id=user.id).order_by(
+            VolunteerAssignment.created_at.desc()
+        ).all()
+        return render_template(
+            "volunteer_dashboard.html", open_requests=open_requests, assignments=assignments,
+            available_donations=available_donations,
+        )
+
+    @app.route("/volunteer/availability", methods=["POST"])
+    @role_required("volunteer")
+    def update_volunteer_availability():
+        user = get_current_user()
+        user.volunteer_available = request.form.get("available") == "1"
+        db.session.commit()
+        flash(
+            "You are now available for food deliveries." if user.volunteer_available
+            else "You are now marked unavailable for food deliveries.",
+            "success",
+        )
+        return redirect(url_for("volunteer_dashboard"))
+
+    @app.route("/volunteer/requests/<int:request_id>/claim", methods=["POST"])
+    @role_required("volunteer")
+    def claim_delivery(request_id):
+        user = get_current_user()
+        food_request = db.get_or_404(FoodRequest, request_id)
+        donation = food_request.donation
+        if not user.volunteer_available:
+            flash("Mark yourself available before claiming a delivery.", "error")
+        elif food_request.request_status != "accepted" or donation.status not in ("available", "claimed") \
+                or donation.expiry_datetime <= utcnow() or donation.donor.account_status != "active" \
+                or food_request.receiver.account_status != "active":
+            flash("This delivery is no longer available.", "error")
+        elif VolunteerAssignment.query.filter_by(request_id=food_request.id).first():
+            flash("Another volunteer has already claimed this delivery.", "error")
+        else:
+            db.session.add(VolunteerAssignment(request_id=food_request.id, volunteer_id=user.id))
+            db.session.add_all([
+                Notification(
+                    user_id=food_request.receiver_id,
+                    message=f"{user.full_name} will deliver your requested {donation.food_name}.",
+                    notification_type="delivery",
+                ),
+                Notification(
+                    user_id=donation.donor_id,
+                    message=f"{user.full_name} claimed the delivery for {donation.food_name}.",
+                    notification_type="delivery",
+                ),
+            ])
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                flash("Another volunteer has already claimed this delivery.", "error")
+                return redirect(url_for("volunteer_dashboard"))
+            flash("Delivery claimed. The donor and recipient have been notified.", "success")
+        return redirect(url_for("volunteer_dashboard"))
+
+    @app.route("/volunteer/requests/<int:request_id>/decline", methods=["POST"])
+    @role_required("volunteer")
+    def decline_delivery(request_id):
+        food_request = db.get_or_404(FoodRequest, request_id)
+        donation = food_request.donation
+        if food_request.request_status != "accepted" or donation.status not in ("available", "claimed") \
+                or donation.expiry_datetime <= utcnow() or donation.donor.account_status != "active" \
+                or food_request.receiver.account_status != "active":
+            flash("This delivery is no longer available.", "error")
+        elif food_request.volunteer_assignment:
+            flash("Another volunteer has already claimed this delivery.", "error")
+        elif VolunteerDecline.query.filter_by(
+            request_id=food_request.id, volunteer_id=get_current_user().id
+        ).first():
+            flash("You have already declined this delivery.", "error")
+        else:
+            db.session.add(VolunteerDecline(
+                request_id=food_request.id, volunteer_id=get_current_user().id
+            ))
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                flash("You have already declined this delivery.", "error")
+                return redirect(url_for("volunteer_dashboard"))
+            flash("Delivery declined. It remains available for other volunteers.", "success")
+        return redirect(url_for("volunteer_dashboard"))
+
+    @app.route("/volunteer/assignments/<int:assignment_id>/complete", methods=["POST"])
+    @role_required("volunteer")
+    def complete_delivery(assignment_id):
+        assignment = db.get_or_404(VolunteerAssignment, assignment_id)
+        if assignment.volunteer_id != get_current_user().id:
+            abort(403)
+        if assignment.status != "active":
+            abort(400, description="This delivery has already been completed.")
+        assignment.status = "completed"
+        assignment.completed_at = utcnow()
+        food_request = assignment.food_request
+        db.session.add_all([
+            Notification(
+                user_id=food_request.receiver_id,
+                message=f"The delivery of {food_request.donation.food_name} has been marked complete.",
+                notification_type="completed",
+            ),
+            Notification(
+                user_id=food_request.donation.donor_id,
+                message=f"{get_current_user().full_name} completed the delivery for "
+                f"{food_request.donation.food_name}.",
+                notification_type="completed",
+            ),
+        ])
+        db.session.commit()
+        flash("Delivery marked as complete. The donor can now finish the food listing.", "success")
+        return redirect(url_for("volunteer_dashboard"))
+
     @app.route("/donations/new", methods=["GET", "POST"])
     @role_required("donor")
     def new_donation():
@@ -287,8 +451,7 @@ def create_app(test_config=None):
             unit = form.get("quantity_unit", "").strip()
             availability = form.get("availability_time", "").strip()
             try:
-                quantity_value = form.get("quantity", "").strip()
-                quantity = float(quantity_value) if quantity_value else 1.0
+                quantity = float(form.get("quantity", "").strip())
                 people_served = int(form.get("people_served", "")) if form.get("people_served", "").strip() else None
                 prepared = parse_donation_datetime(
                     form.get("preparation_datetime", ""),
@@ -310,8 +473,10 @@ def create_app(test_config=None):
                 flash("Food name, a valid category, and pickup address are required.", "error")
             elif len(address) > 300:
                 flash("The pickup address must be 300 characters or fewer. Select fewer places or enter a shorter address.", "error")
-            elif quantity <= 0 or quantity > 100000 or (people_served is not None and people_served <= 0):
-                flash("Quantity and people served must be positive values.", "error")
+            elif not math.isfinite(quantity) or quantity <= 0 or quantity > 100000:
+                flash("The amount to share must be greater than zero and no more than 100,000.", "error")
+            elif people_served is not None and people_served <= 0:
+                flash("People served must be a positive value.", "error")
             elif expiry <= utcnow() or prepared > expiry:
                 flash("The expiry must be in the future and after the preparation time.", "error")
             elif not unit or len(unit) > 24:
@@ -345,7 +510,13 @@ def create_app(test_config=None):
         if donation.status not in ("available", "claimed", "completed"):
             if not user or (user.role != "admin" and user.id != donation.donor_id):
                 abort(404)
-        return render_template("food_details.html", donation=donation)
+        pending_total = db.session.query(func.coalesce(func.sum(FoodRequest.requested_quantity), 0)).filter_by(
+            donation_id=donation.id, request_status="pending"
+        ).scalar()
+        requestable_quantity = max(0.0, donation.quantity_remaining - pending_total)
+        return render_template(
+            "food_details.html", donation=donation, requestable_quantity=requestable_quantity
+        )
 
     @app.route("/reports/new", methods=["POST"])
     @login_required
@@ -389,12 +560,15 @@ def create_app(test_config=None):
         pending_total = db.session.query(func.coalesce(func.sum(FoodRequest.requested_quantity), 0)).filter_by(
             donation_id=donation.id, request_status="pending"
         ).scalar()
+        requestable_quantity = max(0.0, donation.quantity_remaining - pending_total)
         receiver_id = get_current_user().id
         if donation.status != "available" or donation.expiry_datetime <= utcnow() \
                 or donation.donor.account_status != "active":
             flash("This donation is no longer available.", "error")
-        elif quantity <= 0 or quantity > donation.quantity_remaining - pending_total:
-            flash("That quantity is unavailable. Check the remaining amount and pending requests.", "error")
+        elif not math.isfinite(quantity) or quantity <= 0:
+            flash("Enter a valid quantity.", "error")
+        elif quantity > requestable_quantity:
+            flash(f"You can request at most {requestable_quantity:g} {donation.quantity_unit}.", "error")
         elif FoodRequest.query.filter_by(donation_id=donation.id, receiver_id=receiver_id,
                                          request_status="pending").first():
             flash("You already have a pending request for this donation.", "error")
@@ -419,6 +593,43 @@ def create_app(test_config=None):
             FoodRequest.created_at.desc()
         ).all()
         return render_template("requests.html", requests=requests_list)
+
+    @app.route("/requests/<int:request_id>/feedback", methods=["POST"])
+    @role_required("receiver")
+    def submit_food_feedback(request_id):
+        food_request = db.get_or_404(FoodRequest, request_id)
+        if food_request.receiver_id != get_current_user().id:
+            abort(403)
+        if food_request.request_status != "accepted" or food_request.donation.status != "completed":
+            abort(400, description="Feedback is available after the donor completes the donation.")
+        if food_request.feedback:
+            flash("You have already shared feedback for this food.", "error")
+            return redirect(url_for("my_requests"))
+        try:
+            rating = int(request.form.get("rating", ""))
+        except ValueError:
+            rating = 0
+        comment = request.form.get("comment", "").strip()
+        if rating not in range(1, 6):
+            flash("Choose a rating from 1 to 5 stars.", "error")
+        elif len(comment) > 1000:
+            flash("Feedback comments must be 1,000 characters or fewer.", "error")
+        else:
+            db.session.add(FoodFeedback(
+                request_id=food_request.id,
+                rating=rating,
+                comment=comment,
+            ))
+            db.session.add(Notification(
+                user_id=food_request.donation.donor_id,
+                message=f"{get_current_user().full_name} left {rating}-star feedback for "
+                f"'{food_request.donation.food_name}'.",
+                notification_type="feedback",
+            ))
+            db.session.commit()
+            flash("Thank you for sharing your feedback.", "success")
+            return redirect(url_for("my_requests"))
+        return redirect(url_for("my_requests"))
 
     @app.route("/requests/<int:request_id>/decision", methods=["POST"])
     @role_required("donor")
@@ -465,13 +676,21 @@ def create_app(test_config=None):
             abort(403)
         if donation.status not in ("available", "claimed"):
             abort(400, description="Only active donations can be completed.")
+        if any(
+            accepted.volunteer_assignment and accepted.volunteer_assignment.status == "active"
+            for accepted in donation.requests if accepted.request_status == "accepted"
+        ):
+            flash("Wait for the assigned volunteer to complete the delivery first.", "error")
+            return redirect(url_for("donor_dashboard"))
         if any(r.request_status == "pending" for r in donation.requests):
             flash("Resolve pending requests before marking the donation completed.", "error")
         else:
             for accepted in donation.requests:
                 if accepted.request_status == "accepted":
                     db.session.add(Notification(
-                        user_id=accepted.receiver_id, message=f"Pickup of {donation.food_name} is marked complete.",
+                        user_id=accepted.receiver_id,
+                        message=f"Pickup of {donation.food_name} is marked complete. Please share your feedback "
+                        "in My Requests.",
                         notification_type="completed",
                     ))
             donation.status = "completed"
@@ -496,6 +715,8 @@ def create_app(test_config=None):
     def nearby_food():
         expire_old_donations()
         viewer = get_current_user()
+        if viewer.role not in ("donor", "receiver", "admin"):
+            abort(403)
         donations = FoodDonation.query.join(User).filter(
             FoodDonation.status == "available", User.account_status == "active",
             FoodDonation.expiry_datetime > utcnow()
@@ -560,6 +781,7 @@ def create_app(test_config=None):
         stats = {
             "users": User.query.count(), "donors": User.query.filter_by(role="donor").count(),
             "receivers": User.query.filter_by(role="receiver").count(),
+            "pending_receivers": User.query.filter_by(role="receiver", account_status="pending").count(),
             "donations": FoodDonation.query.count(),
             "pending": FoodDonation.query.filter_by(status="pending").count(),
             "completed": FoodDonation.query.filter_by(status="completed").count(),
@@ -611,7 +833,16 @@ def create_app(test_config=None):
         else:
             user.account_status = "inactive" if user.account_status == "active" else "active"
             db.session.commit()
-            flash(f"{user.full_name}'s account is now {user.account_status}.", "success")
+            if user.account_status == "active" and user.role == "receiver":
+                db.session.add(Notification(
+                    user_id=user.id,
+                    message="Your receiver account has been approved by an administrator.",
+                    notification_type="approved",
+                ))
+                db.session.commit()
+                flash(f"{user.full_name}'s receiver account has been approved.", "success")
+            else:
+                flash(f"{user.full_name}'s account is now {user.account_status}.", "success")
         return redirect(url_for("admin_dashboard") + "#users")
 
     @app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
@@ -653,9 +884,19 @@ def create_app(test_config=None):
         action = request.form.get("action")
         if action in ("approve", "reject") and donation.status == "pending":
             donation.status = "available" if action == "approve" else "rejected"
+            if action == "reject":
+                notification_message = (
+                    f"Your food listing '{donation.food_name}' was rejected by the admin team. "
+                    "It will not be shown to receivers."
+                )
+                notification_type = "rejected"
+            else:
+                notification_message = f"Your donation '{donation.food_name}' was approved."
+                notification_type = "moderation"
             db.session.add(Notification(
-                user_id=donation.donor_id, message=f"Your donation '{donation.food_name}' was "
-                f"{'approved' if action == 'approve' else 'rejected'}.", notification_type="moderation",
+                user_id=donation.donor_id,
+                message=notification_message,
+                notification_type=notification_type,
             ))
             db.session.commit()
             flash("Donation approved." if action == "approve" else "Donation rejected.", "success")
@@ -726,6 +967,13 @@ def create_app(test_config=None):
                 f"ALTER TABLE {table_name} ADD COLUMN {column_name} BOOLEAN NOT NULL DEFAULT 0"
             ))
             db.session.commit()
+        if "volunteer_available" not in user_columns:
+            table_name = db.engine.dialect.identifier_preparer.quote(User.__table__.name)
+            column_name = db.engine.dialect.identifier_preparer.quote("volunteer_available")
+            db.session.execute(text(
+                f"ALTER TABLE {table_name} ADD COLUMN {column_name} BOOLEAN NOT NULL DEFAULT 0"
+            ))
+            db.session.commit()
         removed_donations = FoodDonation.query.filter(FoodDonation.category.in_(REMOVED_CATEGORIES)).all()
         if removed_donations:
             for donation in removed_donations:
@@ -748,6 +996,8 @@ def post_auth_destination(user, target):
             if parsed.path == url_for("new_donation") and user.role != "donor":
                 return url_for("dashboard")
             if parsed.path == url_for("receiver_dashboard") and user.role != "receiver":
+                return url_for("dashboard")
+            if parsed.path == url_for("volunteer_dashboard") and user.role != "volunteer":
                 return url_for("dashboard")
             return target
     return url_for("dashboard")
